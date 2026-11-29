@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_PENDING_GRANTS","MAX_PENDING_GRANT_LIFETIME"],"fn":["pending_lifetime"],"struct":["GrantBinding","PendingGrant","PendingGrants","SealedRefreshGrant"]};
