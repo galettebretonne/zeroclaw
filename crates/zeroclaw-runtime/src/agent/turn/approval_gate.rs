@@ -30,6 +30,23 @@ pub(crate) async fn gate_tool_approval(
         .approval
         .map(|mgr| mgr.approval_requirement(tool_name))
         .unwrap_or(ApprovalRequirement::NotRequired);
+    ::zeroclaw_log::approval_trace!(
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_category(::zeroclaw_log::EventCategory::Tool)
+            .with_attrs(::serde_json::json!({
+                "stage": "gate_enter",
+                "tool": tool_name,
+                "requirement": format!("{approval_requirement:?}"),
+                "turn_id": ctx.turn_id,
+                "iteration": iteration + 1,
+                "position": format!("{position:?}"),
+                "channel_name": ctx.channel_name,
+                "channel_alias": ctx.channel.map(::zeroclaw_api::attribution::Attributable::alias),
+                "reply_target": ctx.channel_reply_target,
+                "policy": ctx.approval.map(crate::approval::ApprovalManager::trace_policy),
+            })),
+        "approval trace: gate entered"
+    );
     if let Some(mgr) = ctx.approval
         && approval_requirement == ApprovalRequirement::Prompt
     {
@@ -91,6 +108,20 @@ pub(crate) async fn gate_tool_approval(
                 match response {
                     Ok(Some(a)) => Some(a),
                     Ok(None) if mgr.unsupported_backchannel_may_fall_back(tool_name) => {
+                        ::zeroclaw_log::approval_trace!(
+                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                                .with_category(::zeroclaw_log::EventCategory::Tool)
+                                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({
+                                    "stage": "gate_backchannel_unsupported",
+                                    "tool": tool_name,
+                                    "turn_id": ctx.turn_id,
+                                    "channel_name": ctx.channel_name,
+                                    "channel_alias": ctx.channel.map(::zeroclaw_api::attribution::Attributable::alias),
+                                    "result": "Proceed { approved: false }",
+                                })),
+                            "approval trace: channel cannot prompt, proceeding unapproved"
+                        );
                         return ApprovalGateOutcome::Proceed { approved: false };
                     }
                     Ok(None) => None,
@@ -150,6 +181,22 @@ pub(crate) async fn gate_tool_approval(
                 Err(_) => (ApprovalResponse::No, None, true),
             }
         };
+
+        ::zeroclaw_log::approval_trace!(
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Resolve)
+                .with_category(::zeroclaw_log::EventCategory::Tool)
+                .with_attrs(::serde_json::json!({
+                    "stage": "gate_decided",
+                    "tool": tool_name,
+                    "turn_id": ctx.turn_id,
+                    "decision": format!("{decision:?}"),
+                    "decided_by_channel": decided_by.clone(),
+                    "unanswerable": unanswerable,
+                    "origin_channel": ctx.channel_name,
+                    "origin_alias": ctx.channel.map(::zeroclaw_api::attribution::Attributable::alias),
+                })),
+            "approval trace: gate received a decision"
+        );
 
         let decision_channel = decided_by.unwrap_or_else(|| ctx.channel_name.to_string());
         mgr.record_decision(tool_name, tool_args, &decision, &decision_channel);
@@ -286,9 +333,20 @@ pub(crate) async fn gate_tool_approval(
         }
     }
 
-    ApprovalGateOutcome::Proceed {
-        approved: approval_requirement == ApprovalRequirement::Approved,
-    }
+    let approved = approval_requirement == ApprovalRequirement::Approved;
+    ::zeroclaw_log::approval_trace!(
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Complete)
+            .with_category(::zeroclaw_log::EventCategory::Tool)
+            .with_attrs(::serde_json::json!({
+                "stage": "gate_exit",
+                "tool": tool_name,
+                "turn_id": ctx.turn_id,
+                "approved": approved,
+                "requirement": format!("{approval_requirement:?}"),
+            })),
+        "approval trace: gate exited"
+    );
+    ApprovalGateOutcome::Proceed { approved }
 }
 
 #[cfg(test)]

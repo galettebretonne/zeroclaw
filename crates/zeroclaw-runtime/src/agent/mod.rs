@@ -50,6 +50,16 @@ pub(crate) fn set_runtime_approved_arg(
         && let Some(args) = args.as_object_mut()
     {
         args.insert("approved".to_string(), serde_json::Value::Bool(approved));
+        ::zeroclaw_log::approval_trace!(
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_category(::zeroclaw_log::EventCategory::Tool)
+                .with_attrs(::serde_json::json!({
+                    "stage": "runtime_approved_arg",
+                    "tool": tool_name,
+                    "approved": approved,
+                })),
+            "approval trace: runtime approval flag written to tool arguments"
+        );
     }
 }
 

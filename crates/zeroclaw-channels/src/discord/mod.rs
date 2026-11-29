@@ -118,7 +118,9 @@ pub struct DiscordChannel {
     multi_message_thread_ts: Mutex<HashMap<String, Option<String>>>,
     /// Stall-watchdog timeout in seconds (0 = disabled).
     stall_timeout_secs: u64,
-    pending_approvals: Arc<AsyncMutex<HashMap<String, crate::util::PendingApproval>>>,
+    /// Approval state shared by every instance of this alias: the listener and
+    /// the one-shot instances seeded into tool handles must see the same tokens.
+    pending_approvals: crate::util::SharedApprovalRegistry,
     /// Seconds to wait for an operator reply to a `request_approval` prompt
     /// before treating the silence as a deny. Default 300.
     approval_timeout_secs: u64,
@@ -157,6 +159,37 @@ struct DiscordGatewaySession {
     sequence: Option<i64>,
 }
 
+/// How the inbound path must treat a message that parses as an approval reply.
+/// Every variant except [`Self::PassThrough`] consumes the message: it is
+/// acknowledged in-channel and never reaches the agent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ApprovalReplyOutcome {
+    /// Not an approval reply, or a token this daemon never issued.
+    PassThrough,
+    /// The request was resolved; the originating turn resumed.
+    AckResolved,
+    /// The responder may not answer this request; it stays pending.
+    RejectUnauthorized,
+    /// The request timed out or its receiver went away.
+    AckExpired,
+    /// The request was already answered.
+    AckAlreadySettled,
+}
+
+impl ApprovalReplyOutcome {
+    /// Localized acknowledgement key, or `None` when the message is ordinary
+    /// conversation. Reuses the existing Discord catalogue so every locale
+    /// stays complete.
+    fn ack_key(self) -> Option<&'static str> {
+        match self {
+            Self::PassThrough => None,
+            Self::AckResolved => Some("channel-discord-approval-recorded"),
+            Self::RejectUnauthorized => Some("channel-discord-interaction-unauthorized"),
+            Self::AckExpired | Self::AckAlreadySettled => Some("channel-discord-component-expired"),
+        }
+    }
+}
+
 impl DiscordChannel {
     pub fn new(
         bot_token: String,
@@ -166,12 +199,16 @@ impl DiscordChannel {
         listen_to_bots: bool,
         mention_only: bool,
     ) -> Self {
+        let alias = alias.into();
+        let registry_key = format!("discord.{alias}");
+        let pending_approvals = crate::util::SharedApprovalRegistry::shared(&registry_key);
+        let pending_components = pending::shared_components(&registry_key);
         Self {
             bot_token,
             guild_ids,
             channel_ids: vec![],
             archive_memory: None,
-            alias: alias.into(),
+            alias,
             peer_resolver,
             listen_to_bots,
             mention_only,
@@ -189,14 +226,14 @@ impl DiscordChannel {
             multi_message_confirmed_prefix: Mutex::new(HashMap::new()),
             multi_message_thread_ts: Mutex::new(HashMap::new()),
             stall_timeout_secs: 0,
-            pending_approvals: Arc::new(AsyncMutex::new(HashMap::new())),
+            pending_approvals,
             approval_timeout_secs: 300,
             thread_channels: Arc::new(AsyncMutex::new(HashMap::new())),
             gateway_session: Mutex::new(DiscordGatewaySession::default()),
             slash_commands: false,
             slash_command_scope: zeroclaw_config::schema::SlashCommandScope::Global,
             pending_interactions: Arc::new(Mutex::new(HashMap::new())),
-            pending_components: Arc::new(Mutex::new(pending::PendingComponents::default())),
+            pending_components,
             slash_command_resolver: None,
         }
     }
@@ -797,12 +834,36 @@ impl DiscordChannel {
         // Acquire the async lock first so no synchronous guard crosses an await.
         // Checking and consuming the intent stays atomic for every component kind.
         let approvals = approvals.lock().await;
-        components.lock().take_if(custom_id, |intent| match intent {
+        let taken = components.lock().take_if(custom_id, |intent| match intent {
             ComponentIntent::Approval { token, .. } => approvals.get(token).is_none_or(|pending| {
                 !destination.is_empty() && pending.destination == destination
             }),
             _ => true,
-        })
+        });
+        ::zeroclaw_log::approval_trace!(
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Resolve)
+                .with_category(::zeroclaw_log::EventCategory::Channel)
+                .with_attrs(::serde_json::json!({
+                    "stage": "discord_component_taken",
+                    "custom_id": custom_id,
+                    "destination": destination,
+                    "taken": taken.is_some(),
+                    "pending_count": approvals.len(),
+                })),
+            "approval trace: discord component intent consumption"
+        );
+        taken
+    }
+
+    /// Where an approval prompt for `recipient` is delivered, and therefore the
+    /// only destination whose replies may resolve it. Falls back to the first
+    /// configured channel when the caller supplies no per-message recipient —
+    /// the same fallback `send` uses, so the prompt and its answer agree. `None`
+    /// means there is nowhere to deliver, and the caller must fail rather than
+    /// park a token nobody can ever answer.
+    fn approval_destination(recipient: &str, channel_ids: &[String]) -> Option<String> {
+        let recipient = recipient.split(':').next().unwrap_or(recipient);
+        effective_discord_recipient(recipient, channel_ids).map(str::to_string)
     }
 
     /// Resolve a plaintext approval reply. Only a human allowlisted responder in
@@ -818,16 +879,93 @@ impl DiscordChannel {
         destination: &str,
     ) -> Option<crate::util::PendingApprovalResolution> {
         let (token, response) = crate::util::parse_approval_reply(content)?;
-        Some(
-            crate::util::resolve_pending_approval(
-                &self.pending_approvals,
+        let responder_allowed = !responder_is_bot && self.is_user_allowed(responder);
+        let canonical_destination = Self::canonical_approval_destination(destination);
+        let resolution = self
+            .pending_approvals
+            .resolve(
                 &token,
-                response,
-                !responder_is_bot && self.is_user_allowed(responder),
-                &Self::canonical_approval_destination(destination),
+                response.clone(),
+                responder_allowed,
+                &canonical_destination,
             )
-            .await,
-        )
+            .await;
+        ::zeroclaw_log::approval_trace!(
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Resolve)
+                .with_category(::zeroclaw_log::EventCategory::Channel)
+                .with_attrs(::serde_json::json!({
+                    "stage": "discord_reply_resolved",
+                    "alias": self.alias.clone(),
+                    "registry_key": format!("discord.{}", self.alias),
+                    "token": token.clone(),
+                    "response": format!("{response:?}"),
+                    "responder": responder,
+                    "responder_is_bot": responder_is_bot,
+                    "responder_allowed": responder_allowed,
+                    "destination": destination,
+                    "canonical_destination": canonical_destination,
+                    "resolution": format!("{resolution:?}"),
+                })),
+            "approval trace: discord approval reply resolved"
+        );
+        Some(resolution)
+    }
+
+    /// What the inbound path should do with a message that parses as an
+    /// approval reply. A recognized reply is always consumed here — even when
+    /// it is invalid — so it can never be reinterpreted by the model as
+    /// ordinary conversation.
+    async fn handle_approval_reply(
+        &self,
+        content: &str,
+        responder: &str,
+        responder_is_bot: bool,
+        destination: &str,
+    ) -> ApprovalReplyOutcome {
+        use crate::util::{PendingApprovalResolution, SettledApproval};
+        let outcome = match self
+            .resolve_approval_reply(content, responder, responder_is_bot, destination)
+            .await
+        {
+            None => ApprovalReplyOutcome::PassThrough,
+            Some(PendingApprovalResolution::Resolved) => ApprovalReplyOutcome::AckResolved,
+            Some(PendingApprovalResolution::Rejected) => ApprovalReplyOutcome::RejectUnauthorized,
+            Some(PendingApprovalResolution::ReceiverClosed) => ApprovalReplyOutcome::AckExpired,
+            Some(PendingApprovalResolution::NotFound) => {
+                // The token is gone, but it may be one we issued and already
+                // settled. Answer deterministically instead of passing chat —
+                // but only to an authorized human in the channel where it was
+                // settled, so the tombstone is not observable elsewhere.
+                if responder_is_bot || !self.is_user_allowed(responder) {
+                    return ApprovalReplyOutcome::PassThrough;
+                }
+                let Some((token, _)) = crate::util::parse_approval_reply(content) else {
+                    return ApprovalReplyOutcome::PassThrough;
+                };
+                match self
+                    .pending_approvals
+                    .settled(&token, &Self::canonical_approval_destination(destination))
+                {
+                    Some(SettledApproval::Resolved) => ApprovalReplyOutcome::AckAlreadySettled,
+                    Some(SettledApproval::Expired) => ApprovalReplyOutcome::AckExpired,
+                    None => ApprovalReplyOutcome::PassThrough,
+                }
+            }
+        };
+        ::zeroclaw_log::approval_trace!(
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_category(::zeroclaw_log::EventCategory::Channel)
+                .with_attrs(::serde_json::json!({
+                    "stage": "discord_reply_handled",
+                    "alias": self.alias.clone(),
+                    "registry_key": format!("discord.{}", self.alias),
+                    "destination": destination,
+                    "responder": responder,
+                    "outcome": format!("{outcome:?}"),
+                })),
+            "approval trace: discord reply handling completed"
+        );
+        outcome
     }
 
     fn bot_user_id_from_token(token: &str) -> Option<String> {
@@ -2674,7 +2812,7 @@ impl Channel for DiscordChannel {
                                     let thread_channels = Arc::clone(&self.thread_channels);
                                     let pending = Arc::clone(&self.pending_interactions);
                                     let pending_components = Arc::clone(&self.pending_components);
-                                    let pending_approvals = Arc::clone(&self.pending_approvals);
+                                    let pending_approvals = self.pending_approvals.clone();
                                     let alias = self.alias.clone();
                                     let tx = tx.clone();
 
@@ -2934,14 +3072,13 @@ impl Channel for DiscordChannel {
                                         // every accepted intent is consumed exactly once.
                                         let intent = Self::take_authorized_component(
                                             &pending_components,
-                                            &pending_approvals,
+                                            pending_approvals.pending_map(),
                                             &custom_id_raw,
                                             &interaction_channel,
                                         ).await;
                                         let prompt = match intent {
                                             Some(ComponentIntent::Approval { token, decision }) => {
-                                                let resolution = crate::util::resolve_pending_approval(
-                                                    &pending_approvals,
+                                                let resolution = pending_approvals.resolve(
                                                     &token,
                                                     decision.response(),
                                                     true,
@@ -3351,14 +3488,25 @@ impl Channel for DiscordChannel {
                         .to_string();
 
                     // Intercept approval replies before forwarding to the agent.
-                    if let Some(resolution) = self
-                        .resolve_approval_reply(&final_content, author_id, author_is_bot, &channel_id)
-                        .await
-                        && !matches!(
-                            resolution,
-                            crate::util::PendingApprovalResolution::NotFound
+                    // A message naming a token this daemon issued is always
+                    // consumed here — resolved, rejected, expired or duplicate —
+                    // so it can never be reinterpreted by the model as chat.
+                    if let Some(ack_key) = self
+                        .handle_approval_reply(
+                            &final_content,
+                            author_id,
+                            author_is_bot,
+                            &channel_id,
                         )
+                        .await
+                        .ack_key()
                     {
+                        let ack = i18n::get_required_cli_string(ack_key);
+                        if let Err(err) =
+                            self.send(&SendMessage::new(ack, &channel_id)).await
+                        {
+                            ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"error": err.to_string()})), "discord approval reply ack failed");
+                        }
                         continue;
                     }
 
@@ -4024,32 +4172,78 @@ impl Channel for DiscordChannel {
         if parse_discord_interaction_target(recipient).is_some() {
             anyhow::bail!("approval prompts are not supported over interaction replies");
         }
-        let token = crate::util::new_approval_token();
+
+        // The destination is where the prompt is actually delivered, and the
+        // only channel whose replies may resolve it. A caller with no
+        // per-message recipient (a web turn) gets the configured channel, not
+        // an empty destination no reply could ever match.
+        let Some(channel_id) = Self::approval_destination(recipient, &self.channel_ids) else {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "tool": request.tool_name,
+                        "recipient": recipient,
+                    })),
+                "discord approval prompt has no destination channel"
+            );
+            return Err(anyhow::Error::msg(
+                "no Discord channel configured for approval prompt",
+            ));
+        };
 
         let (tx, rx) = oneshot::channel();
-        self.pending_approvals.lock().await.insert(
-            token.clone(),
-            crate::util::PendingApproval {
-                sender: tx,
-                destination: Self::canonical_approval_destination(recipient),
-                tool_name: request.tool_name.clone(),
-            },
-        );
+        let token = self
+            .pending_approvals
+            .register(tx, channel_id.clone(), request.tool_name.clone())
+            .await;
         let mut guard = crate::util::PendingApprovalGuard::new(
-            Arc::clone(&self.pending_approvals),
+            self.pending_approvals.pending_arc(),
             token.clone(),
         );
-
-        // Strip thread suffix — approval message goes to the channel root.
-        let channel_id = recipient.split(':').next().unwrap_or(recipient);
+        let started = std::time::Instant::now();
+        ::zeroclaw_log::approval_trace!(
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Register)
+                .with_category(::zeroclaw_log::EventCategory::Channel)
+                .with_attrs(::serde_json::json!({
+                    "stage": "discord_prompt_registered",
+                    "alias": self.alias.clone(),
+                    "registry_key": format!("discord.{}", self.alias),
+                    "token": token.clone(),
+                    "tool": request.tool_name,
+                    "recipient": recipient,
+                    "destination": channel_id,
+                    "slash_commands": self.slash_commands,
+                    "timeout_secs": self.approval_timeout_secs,
+                })),
+            "approval trace: discord approval token registered"
+        );
 
         let emitted = if self.slash_commands {
-            self.send_buttoned_approval(channel_id, &token, request)
+            self.send_buttoned_approval(&channel_id, &token, request)
                 .await
         } else {
-            self.send_plaintext_approval(channel_id, &token, request)
+            self.send_plaintext_approval(&channel_id, &token, request)
                 .await
         };
+        ::zeroclaw_log::approval_trace!(
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Send)
+                .with_category(::zeroclaw_log::EventCategory::Channel)
+                .with_outcome(if emitted.is_ok() {
+                    ::zeroclaw_log::EventOutcome::Success
+                } else {
+                    ::zeroclaw_log::EventOutcome::Failure
+                })
+                .with_attrs(::serde_json::json!({
+                    "stage": "discord_prompt_emitted",
+                    "alias": self.alias.clone(),
+                    "token": token.clone(),
+                    "destination": channel_id,
+                    "error": emitted.as_ref().err().map(|e| e.to_string()),
+                })),
+            "approval trace: discord approval prompt delivery finished"
+        );
         if let Err(err) = emitted {
             guard.remove().await;
             return Err(err);
@@ -4068,6 +4262,11 @@ impl Channel for DiscordChannel {
                 Ok(Err(_)) => {
                     // Sender dropped: the gateway task went away without a click.
                     guard.remove().await;
+                    self.pending_approvals.record_settled(
+                        &token,
+                        crate::util::SettledApproval::Expired,
+                        &channel_id,
+                    );
                     zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
                         ChannelApprovalResponse::Deny,
                         zeroclaw_api::channel::ApprovalSource::Unreachable,
@@ -4075,12 +4274,33 @@ impl Channel for DiscordChannel {
                 }
                 Err(_) => {
                     guard.remove().await;
+                    self.pending_approvals.record_settled(
+                        &token,
+                        crate::util::SettledApproval::Expired,
+                        &channel_id,
+                    );
                     zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
                         ChannelApprovalResponse::Deny,
                         zeroclaw_api::channel::ApprovalSource::TimedOut,
                     )
                 }
             };
+        ::zeroclaw_log::approval_trace!(
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Resolve)
+                .with_category(::zeroclaw_log::EventCategory::Channel)
+                .with_attrs(::serde_json::json!({
+                    "stage": "discord_prompt_resolved",
+                    "alias": self.alias.clone(),
+                    "registry_key": format!("discord.{}", self.alias),
+                    "token": token,
+                    "tool": request.tool_name,
+                    "destination": channel_id,
+                    "response": format!("{:?}", attributed.response),
+                    "source": format!("{:?}", attributed.source),
+                    "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                })),
+            "approval trace: discord approval prompt resolved"
+        );
         Ok(Some(attributed))
     }
 
@@ -7868,13 +8088,261 @@ mod tests {
         let ch = DiscordChannel::new(
             "token".into(),
             vec![],
-            "discord_test_alias",
+            "discord_test_alias_empty_registry",
             Arc::new(Vec::new),
             listen_to_bots,
             mention_only,
         );
-        let map = ch.pending_approvals.try_lock().unwrap();
+        let map = ch.pending_approvals.pending_map().try_lock().unwrap();
         assert!(map.is_empty());
+    }
+
+    /// A web turn has no per-message recipient; the prompt goes to the first
+    /// configured channel. The recorded destination must be that same channel,
+    /// never the empty string (which no reply can ever match).
+    #[test]
+    fn approval_destination_matches_the_prompt_delivery_channel() {
+        let ids = vec!["c1".to_string()];
+        assert_eq!(
+            DiscordChannel::approval_destination("", &ids),
+            Some("c1".to_string())
+        );
+        assert_eq!(
+            DiscordChannel::approval_destination("c2:thread", &ids),
+            Some("c2".to_string())
+        );
+        assert_eq!(DiscordChannel::approval_destination("", &[]), None);
+    }
+
+    /// The web -> Discord -> resume path: the approval is registered by one
+    /// instance (the one seeded into the tool handles) and answered on another
+    /// (the daemon's listener). Both must share the alias registry.
+    #[tokio::test]
+    async fn seeded_instance_approval_resolves_via_the_listener_instance() {
+        let peers: Arc<dyn Fn() -> Vec<String> + Send + Sync> = Arc::new(|| vec!["u1".to_string()]);
+        let seeded = DiscordChannel::new(
+            "token".into(),
+            vec![],
+            "discord_cross_instance_registry",
+            peers.clone(),
+            false,
+            false,
+        );
+        let listener = DiscordChannel::new(
+            "token".into(),
+            vec![],
+            "discord_cross_instance_registry",
+            peers,
+            false,
+            false,
+        );
+
+        let (tx, rx) = oneshot::channel();
+        let token = seeded
+            .pending_approvals
+            .register(tx, "c1".to_string(), "model_routing_config".to_string())
+            .await;
+
+        assert_eq!(
+            listener
+                .resolve_approval_reply(&format!("{token} yes"), "u1", false, "c1")
+                .await,
+            Some(crate::util::PendingApprovalResolution::Resolved),
+            "the listener must find the token registered by the seeded instance"
+        );
+        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            seeded.pending_approvals.settled(&token, "c1"),
+            Some(crate::util::SettledApproval::Resolved)
+        );
+    }
+
+    /// Once a request timed out, a late reply still gets an explicit answer and
+    /// is never forwarded to the agent as chat.
+    #[tokio::test]
+    async fn expired_token_reply_is_consumed_deterministically() {
+        let ch = DiscordChannel::new(
+            "token".into(),
+            vec![],
+            "discord_expired_registry",
+            Arc::new(|| vec!["u1".to_string()]),
+            false,
+            false,
+        );
+        let (tx, _rx) = oneshot::channel();
+        let token = ch
+            .pending_approvals
+            .register(tx, "c1".to_string(), "tool".to_string())
+            .await;
+        // Mirrors the timeout branch of request_approval_attributed.
+        ch.pending_approvals
+            .pending_map()
+            .lock()
+            .await
+            .remove(&token);
+        ch.pending_approvals
+            .record_settled(&token, crate::util::SettledApproval::Expired, "c1");
+
+        assert_eq!(
+            ch.handle_approval_reply(&format!("{token} yes"), "u1", false, "c1")
+                .await,
+            ApprovalReplyOutcome::AckExpired
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_reply_is_acknowledged_as_already_settled() {
+        let ch = DiscordChannel::new(
+            "token".into(),
+            vec![],
+            "discord_duplicate_registry",
+            Arc::new(|| vec!["u1".to_string()]),
+            false,
+            false,
+        );
+        let (tx, rx) = oneshot::channel();
+        let token = ch
+            .pending_approvals
+            .register(tx, "c1".to_string(), "tool".to_string())
+            .await;
+        assert_eq!(
+            ch.handle_approval_reply(&format!("{token} yes"), "u1", false, "c1")
+                .await,
+            ApprovalReplyOutcome::AckResolved
+        );
+        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            ch.handle_approval_reply(&format!("{token} no"), "u1", false, "c1")
+                .await,
+            ApprovalReplyOutcome::AckAlreadySettled,
+            "a replay must not reach the agent or resolve twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn unauthorized_reply_is_rejected_and_request_stays_pending() {
+        let ch = DiscordChannel::new(
+            "token".into(),
+            vec![],
+            "discord_unauthorized_registry",
+            Arc::new(|| vec!["u1".to_string()]),
+            false,
+            false,
+        );
+        let (tx, rx) = oneshot::channel();
+        let token = ch
+            .pending_approvals
+            .register(tx, "c1".to_string(), "tool".to_string())
+            .await;
+
+        assert_eq!(
+            ch.handle_approval_reply(&format!("{token} yes"), "intruder", false, "c1")
+                .await,
+            ApprovalReplyOutcome::RejectUnauthorized
+        );
+        assert_eq!(
+            ch.handle_approval_reply(&format!("{token} yes"), "u1", false, "c2")
+                .await,
+            ApprovalReplyOutcome::RejectUnauthorized,
+            "a reply from another channel must not resolve the request"
+        );
+        assert!(
+            ch.pending_approvals
+                .pending_map()
+                .lock()
+                .await
+                .contains_key(&token),
+            "rejected replies must not consume the request"
+        );
+
+        assert_eq!(
+            ch.handle_approval_reply(&format!("{token} yes"), "u1", false, "c1")
+                .await,
+            ApprovalReplyOutcome::AckResolved
+        );
+        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
+    }
+
+    #[tokio::test]
+    async fn unknown_token_is_passed_through_to_the_agent() {
+        let ch = DiscordChannel::new(
+            "token".into(),
+            vec![],
+            "discord_unknown_token_registry",
+            Arc::new(|| vec!["u1".to_string()]),
+            false,
+            false,
+        );
+        assert_eq!(
+            ch.handle_approval_reply("zzzzzz yes", "u1", false, "c1")
+                .await,
+            ApprovalReplyOutcome::PassThrough
+        );
+        assert_eq!(
+            ch.handle_approval_reply("just chatting", "u1", false, "c1")
+                .await,
+            ApprovalReplyOutcome::PassThrough
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_resolve_independently() {
+        let ch = DiscordChannel::new(
+            "token".into(),
+            vec![],
+            "discord_concurrent_registry",
+            Arc::new(|| vec!["u1".to_string()]),
+            false,
+            false,
+        );
+        let (tx_a, rx_a) = oneshot::channel();
+        let token_a = ch
+            .pending_approvals
+            .register(tx_a, "c1".to_string(), "tool_a".to_string())
+            .await;
+        let (tx_b, rx_b) = oneshot::channel();
+        let token_b = ch
+            .pending_approvals
+            .register(tx_b, "c1".to_string(), "tool_b".to_string())
+            .await;
+        assert_ne!(token_a, token_b);
+
+        assert_eq!(
+            ch.handle_approval_reply(&format!("{token_b} no"), "u1", false, "c1")
+                .await,
+            ApprovalReplyOutcome::AckResolved
+        );
+        assert_eq!(
+            ch.handle_approval_reply(&format!("{token_a} yes"), "u1", false, "c1")
+                .await,
+            ApprovalReplyOutcome::AckResolved
+        );
+        assert_eq!(rx_a.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(rx_b.await.unwrap(), ChannelApprovalResponse::Deny);
+    }
+
+    #[tokio::test]
+    async fn approval_without_any_destination_fails_fast_and_parks_nothing() {
+        let ch = DiscordChannel::new(
+            "token".into(),
+            vec![],
+            "discord_no_destination_registry",
+            Arc::new(|| vec!["u1".to_string()]),
+            false,
+            false,
+        );
+        let request = ChannelApprovalRequest {
+            tool_name: "model_routing_config".to_string(),
+            arguments_summary: "action: get".to_string(),
+            raw_arguments: None,
+            position: None,
+        };
+        let err = match ch.request_approval_attributed("", &request).await {
+            Ok(_) => panic!("no channel configured means nowhere to deliver"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("no Discord channel"));
+        assert!(ch.pending_approvals.pending_map().lock().await.is_empty());
     }
 
     #[test]
@@ -7901,13 +8369,13 @@ mod tests {
         let ch = DiscordChannel::new(
             "token".into(),
             vec![],
-            "discord_test_alias",
+            "discord_test_alias_oneshot",
             Arc::new(Vec::new),
             listen_to_bots,
             mention_only,
         );
         let (tx, rx) = oneshot::channel();
-        ch.pending_approvals.lock().await.insert(
+        ch.pending_approvals.pending_map().lock().await.insert(
             "abc123".to_string(),
             crate::util::PendingApproval {
                 sender: tx,
@@ -7916,7 +8384,7 @@ mod tests {
             },
         );
         let resolution = crate::util::resolve_pending_approval(
-            &ch.pending_approvals,
+            ch.pending_approvals.pending_map(),
             "abc123",
             ChannelApprovalResponse::Deny,
             true,
@@ -8054,13 +8522,13 @@ mod tests {
         let ch = DiscordChannel::new(
             "token".into(),
             vec![],
-            "discord_test_alias",
+            "discord_plaintext_authz_registry",
             Arc::new(|| vec!["u1".to_string(), "peer-bot".to_string()]),
             true,
             false,
         );
         let (tx, mut rx) = oneshot::channel();
-        ch.pending_approvals.lock().await.insert(
+        ch.pending_approvals.pending_map().lock().await.insert(
             "tok123".to_string(),
             crate::util::PendingApproval {
                 sender: tx,
@@ -8086,7 +8554,13 @@ mod tests {
                 .await,
             Some(crate::util::PendingApprovalResolution::Rejected)
         );
-        assert!(ch.pending_approvals.lock().await.contains_key("tok123"));
+        assert!(
+            ch.pending_approvals
+                .pending_map()
+                .lock()
+                .await
+                .contains_key("tok123")
+        );
         assert!(rx.try_recv().is_err());
 
         assert_eq!(
@@ -8107,7 +8581,7 @@ mod tests {
         let src = include_str!("mod.rs");
         let prod = &src[..src.find("mod tests {").expect("test module present")];
         let calls: Vec<usize> = prod
-            .match_indices(".resolve_approval_reply(")
+            .match_indices(".handle_approval_reply(")
             .map(|(i, _)| i)
             .collect();
         assert_eq!(

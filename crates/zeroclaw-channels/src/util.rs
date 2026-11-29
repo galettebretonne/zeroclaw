@@ -834,6 +834,169 @@ pub(crate) async fn resolve_pending_approval_with_tool(
     }
 }
 
+/// How a token that is no longer pending was settled. Kept after the pending
+/// entry is gone so a late `yes`/`no` is answered deterministically instead of
+/// being mistaken for ordinary conversation and handed to the model.
+#[cfg(any(feature = "channel-discord", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SettledApproval {
+    /// A responder resolved the request; the originating turn resumed.
+    Resolved,
+    /// The request timed out (or its receiver went away) without an answer.
+    Expired,
+}
+
+/// How long a settled token is remembered. Long enough that a reply typed
+/// after the prompt timed out still gets an explicit answer, short enough that
+/// the map cannot grow without bound in a long-running daemon.
+#[cfg(any(feature = "channel-discord", test))]
+const SETTLED_APPROVAL_RETENTION: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// One settled token: its fate, the destination whose replies may be
+/// acknowledged, and when it settled (for retention pruning).
+#[cfg(any(feature = "channel-discord", test))]
+struct SettledEntry {
+    state: SettledApproval,
+    destination: String,
+    at: std::time::Instant,
+}
+
+/// Approval state shared by every channel instance built for one alias.
+///
+/// The daemon builds the Discord listener once, but one-shot surfaces such as
+/// `register_channels_for_tools` build *additional* instances from a config
+/// snapshot. Those instances never listen. With a per-instance map, an
+/// approval prompt sent through a seeded instance registered a token in a map
+/// the listener could not see: the reply fell through to the agent and was
+/// answered by the model. Sharing by alias makes the token visible to the
+/// instance that actually receives the answer.
+///
+/// `settled` remembers the fate of tokens that already left `pending`, so an
+/// expired or already-answered request can be acknowledged instead of being
+/// passed through as chat.
+///
+/// Tests must use a unique alias per case: registries are process-wide.
+#[cfg(any(feature = "channel-discord", test))]
+#[derive(Clone, Default)]
+pub(crate) struct SharedApprovalRegistry {
+    pending: Arc<tokio::sync::Mutex<HashMap<String, PendingApproval>>>,
+    settled: Arc<std::sync::Mutex<HashMap<String, SettledEntry>>>,
+}
+
+#[cfg(any(feature = "channel-discord", test))]
+impl SharedApprovalRegistry {
+    /// The registry for `key` (normally `<channel>.<alias>`), created on first
+    /// use and shared by every instance that asks for the same key.
+    pub(crate) fn shared(key: &str) -> Self {
+        static REGISTRIES: std::sync::OnceLock<
+            std::sync::Mutex<HashMap<String, SharedApprovalRegistry>>,
+        > = std::sync::OnceLock::new();
+        REGISTRIES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// The pending map, for callers that still take it directly.
+    pub(crate) fn pending_map(&self) -> &tokio::sync::Mutex<HashMap<String, PendingApproval>> {
+        &self.pending
+    }
+
+    /// A handle on the pending map, for cancellation guards that outlive the
+    /// borrow.
+    pub(crate) fn pending_arc(&self) -> Arc<tokio::sync::Mutex<HashMap<String, PendingApproval>>> {
+        Arc::clone(&self.pending)
+    }
+
+    /// Register `sender` under a fresh token that collides with neither a
+    /// pending request nor a settled one. Returns the token.
+    pub(crate) async fn register(
+        &self,
+        sender: tokio::sync::oneshot::Sender<zeroclaw_api::channel::ChannelApprovalResponse>,
+        destination: String,
+        tool_name: String,
+    ) -> String {
+        let mut pending = self.pending.lock().await;
+        let settled = self.settled.lock().unwrap_or_else(|e| e.into_inner());
+        let token = loop {
+            let candidate = new_approval_token();
+            if !pending.contains_key(&candidate) && !settled.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        pending.insert(
+            token.clone(),
+            PendingApproval {
+                sender,
+                destination,
+                tool_name,
+            },
+        );
+        token
+    }
+
+    /// Resolve `token` and remember the outcome when the entry leaves
+    /// `pending`. A rejected responder or an unknown token records nothing:
+    /// the request may still be answered by someone legitimate.
+    pub(crate) async fn resolve(
+        &self,
+        token: &str,
+        response: zeroclaw_api::channel::ChannelApprovalResponse,
+        responder_allowed: bool,
+        destination: &str,
+    ) -> PendingApprovalResolution {
+        let resolution = resolve_pending_approval(
+            &self.pending,
+            token,
+            response,
+            responder_allowed,
+            destination,
+        )
+        .await;
+        match resolution {
+            PendingApprovalResolution::Resolved => {
+                self.record_settled(token, SettledApproval::Resolved, destination)
+            }
+            PendingApprovalResolution::ReceiverClosed => {
+                self.record_settled(token, SettledApproval::Expired, destination)
+            }
+            PendingApprovalResolution::NotFound | PendingApprovalResolution::Rejected => {}
+        }
+        resolution
+    }
+
+    /// Record that `token` left `pending` without (or after) a resolution.
+    pub(crate) fn record_settled(&self, token: &str, state: SettledApproval, destination: &str) {
+        let mut settled = self.settled.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        settled.retain(|_, entry| now.duration_since(entry.at) < SETTLED_APPROVAL_RETENTION);
+        settled.insert(
+            token.to_string(),
+            SettledEntry {
+                state,
+                destination: destination.to_string(),
+                at: now,
+            },
+        );
+    }
+
+    /// The recorded fate of `token`, if it is still within the retention
+    /// window and was settled in `destination`. A reply in any other channel
+    /// gets no acknowledgement: the tombstone must not be observable there.
+    pub(crate) fn settled(&self, token: &str, destination: &str) -> Option<SettledApproval> {
+        let settled = self.settled.lock().unwrap_or_else(|e| e.into_inner());
+        settled
+            .get(token)
+            .filter(|entry| {
+                entry.destination == destination && entry.at.elapsed() < SETTLED_APPROVAL_RETENTION
+            })
+            .map(|entry| entry.state)
+    }
+}
+
 /// Generate a conversation history key from a channel message.
 pub fn conversation_history_key(msg: &zeroclaw_api::channel::ChannelMessage) -> String {
     match &msg.thread_ts {

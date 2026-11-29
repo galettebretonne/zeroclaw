@@ -93,6 +93,22 @@ pub fn debug_enabled() -> bool {
     )
 }
 
+static APPROVAL_TRACE_ENABLED: ::std::sync::OnceLock<bool> = ::std::sync::OnceLock::new();
+
+#[must_use]
+pub fn approval_trace_enabled() -> bool {
+    *APPROVAL_TRACE_ENABLED.get_or_init(|| {
+        matches!(
+            ::std::env::var("ZEROCLAW_TRACE_APPROVAL")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
 #[doc(hidden)]
 #[must_use]
 pub fn __private_test_writer_lock() -> impl Drop {

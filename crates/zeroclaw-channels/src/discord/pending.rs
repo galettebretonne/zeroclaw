@@ -2,6 +2,7 @@
 //! server-side intent it resolves.
 
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Components live as long as their interaction-followup token (15 min); a click
@@ -37,6 +38,22 @@ struct Entry {
 #[derive(Default)]
 pub(crate) struct PendingComponents {
     entries: HashMap<String, Entry>,
+}
+
+/// Component intents for one channel alias, shared by every instance built for
+/// it. The instance that emits a button is not always the one that receives
+/// the click: one-shot instances seeded into tool handles never listen, so a
+/// per-instance registry made their buttons unanswerable ("expired").
+pub(crate) fn shared_components(key: &str) -> Arc<parking_lot::Mutex<PendingComponents>> {
+    static REGISTRIES: OnceLock<
+        parking_lot::Mutex<HashMap<String, Arc<parking_lot::Mutex<PendingComponents>>>>,
+    > = OnceLock::new();
+    REGISTRIES
+        .get_or_init(Default::default)
+        .lock()
+        .entry(key.to_string())
+        .or_default()
+        .clone()
 }
 
 impl PendingComponents {

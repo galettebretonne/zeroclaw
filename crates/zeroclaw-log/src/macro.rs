@@ -26,6 +26,15 @@ macro_rules! record {
 }
 
 #[macro_export]
+macro_rules! approval_trace {
+    ($event:expr, $msg:expr $(,)?) => {{
+        if $crate::approval_trace_enabled() {
+            $crate::record!(WARN, $event, $msg);
+        }
+    }};
+}
+
+#[macro_export]
 macro_rules! attribution_span {
     ($attributable:expr) => {{
         let __zc_thing = $attributable;

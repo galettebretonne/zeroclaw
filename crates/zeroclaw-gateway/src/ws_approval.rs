@@ -112,6 +112,18 @@ impl Channel for WsApprovalChannel {
         let request_id = Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         self.pending.lock().insert(request_id.clone(), tx);
+        ::zeroclaw_log::approval_trace!(
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Send)
+                .with_category(::zeroclaw_log::EventCategory::Channel)
+                .with_attrs(::serde_json::json!({
+                    "stage": "ws_approval_request",
+                    "request_id": &request_id,
+                    "tool": &request.tool_name,
+                    "timeout_secs": self.timeout.as_secs(),
+                    "pending_count": self.pending.lock().len(),
+                })),
+            "approval trace: websocket approval prompt parked"
+        );
 
         let event = TurnEvent::ApprovalRequest {
             request_id: request_id.clone(),
@@ -128,30 +140,43 @@ impl Channel for WsApprovalChannel {
             return Ok(None);
         }
 
-        match tokio::time::timeout(self.timeout, rx).await {
-            Ok(Ok(decision)) => Ok(Some(AttributedApprovalResponse::operator(decision))),
+        let attributed = match tokio::time::timeout(self.timeout, rx).await {
+            Ok(Ok(decision)) => AttributedApprovalResponse::operator(decision),
             Ok(Err(_)) => {
                 // Sender dropped without responding (connection closed
                 // mid-prompt). Treat as deny rather than None so the agent
                 // does not silently fall back to "no channel handled this" —
                 // but mark it Unreachable, because nobody answered.
                 self.pending.lock().remove(&request_id);
-                Ok(Some(AttributedApprovalResponse::from_runtime(
+                AttributedApprovalResponse::from_runtime(
                     ChannelApprovalResponse::Deny,
                     ApprovalSource::Unreachable,
-                )))
+                )
             }
             Err(_) => {
                 // Timeout: pop and deny. Mirrors Telegram / Slack behaviour
                 // when the operator does not tap a button in time. This deny is
                 // the runtime's, not the operator's.
                 self.pending.lock().remove(&request_id);
-                Ok(Some(AttributedApprovalResponse::from_runtime(
+                AttributedApprovalResponse::from_runtime(
                     ChannelApprovalResponse::Deny,
                     ApprovalSource::TimedOut,
-                )))
+                )
             }
-        }
+        };
+        ::zeroclaw_log::approval_trace!(
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Resolve)
+                .with_category(::zeroclaw_log::EventCategory::Channel)
+                .with_attrs(::serde_json::json!({
+                    "stage": "ws_approval_resolved",
+                    "request_id": &request_id,
+                    "tool": &request.tool_name,
+                    "response": format!("{:?}", attributed.response),
+                    "source": format!("{:?}", attributed.source),
+                })),
+            "approval trace: websocket approval prompt resolved"
+        );
+        Ok(Some(attributed))
     }
 }
 

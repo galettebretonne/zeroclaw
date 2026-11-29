@@ -235,6 +235,23 @@ pub(crate) async fn resolve_routed_approval(
                 .find(|(name, _)| name.as_str() == route.approver_channel)
                 .map(|(name, channel)| (name.clone(), Arc::clone(channel)))
         });
+    let mut registered_keys: Vec<String> = handles.read().keys().cloned().collect();
+    registered_keys.sort();
+    ::zeroclaw_log::approval_trace!(
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Query)
+            .with_category(::zeroclaw_log::EventCategory::Channel)
+            .with_attrs(::serde_json::json!({
+                "stage": "route_lookup",
+                "tool": request.tool_name,
+                "approver_channel": route.approver_channel,
+                "approver_recipient": approver_recipient,
+                "approver_found": approver.is_some(),
+                "registered_keys": registered_keys,
+                "on_no_approver": format!("{:?}", route.on_no_approver),
+                "timeout_secs": route.timeout_secs,
+            })),
+        "approval trace: routed approver lookup"
+    );
 
     // `source` is tracked alongside `reason` so the fail-closed deny below can
     // say WHY no operator decided, rather than leaving the caller to guess from
@@ -256,6 +273,19 @@ pub(crate) async fn resolve_routed_approval(
                     attributed.source,
                 ),
                 Ok(Some(attributed)) => {
+                    ::zeroclaw_log::approval_trace!(
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Resolve)
+                            .with_category(::zeroclaw_log::EventCategory::Channel)
+                            .with_attrs(::serde_json::json!({
+                                "stage": "route_decided",
+                                "tool": request.tool_name,
+                                "channel": channel_name.clone(),
+                                "response": format!("{:?}", attributed.response),
+                                "source": format!("{:?}", attributed.source),
+                                "decider": attributed.decided_by.clone(),
+                            })),
+                        "approval trace: routed approver answered"
+                    );
                     return RoutedApproval::Decided {
                         response: attributed.response,
                         decider: Some(channel_name),
@@ -3559,6 +3589,23 @@ impl Agent {
         } else {
             ApprovalManager::for_non_interactive(risk_profile)
         };
+        ::zeroclaw_log::approval_trace!(
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Register)
+                .with_category(::zeroclaw_log::EventCategory::Agent)
+                .with_attrs(::serde_json::json!({
+                    "stage": "agent_constructed",
+                    "agent": agent_alias,
+                    "approval_backchannel": approval_backchannel,
+                    "route": risk_profile.approval_route.as_ref().map(|r| ::serde_json::json!({
+                        "approver_channel": r.approver_channel,
+                        "approver_recipient": r.approver_recipient,
+                        "on_no_approver": format!("{:?}", r.on_no_approver),
+                        "timeout_secs": r.timeout_secs,
+                    })),
+                    "policy": approval_manager.trace_policy(),
+                })),
+            "approval trace: agent approval policy constructed"
+        );
 
         // Daemon-backed agents resolve limits from a generation CELL rather than
         // directly from `live_config`. Callers with an acknowledged model
@@ -5126,6 +5173,7 @@ impl Agent {
                 Box::new(crate::agent::approval_bridge::AskUserApprovalBridge::new(
                     Arc::clone(handles),
                     self.approval_route.clone(),
+                    Some(self.channel_name.clone()),
                 )) as Box<dyn zeroclaw_api::channel::Channel>
             });
 

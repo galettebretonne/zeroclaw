@@ -1,8 +1,10 @@
-//! The agent's approval bridge: a synthetic [`Channel`] that fans a single
-//! tool-approval request out to every registered `ask_user` back-channel (ACP
-//! editor, WebSocket dashboard, …) and returns the first decisive answer.
+//! The agent's approval bridge: a synthetic [`Channel`] that asks the turn's
+//! originating back-channel first, falling back to a deterministic fan-out over
+//! every registered `ask_user` back-channel when the origin is unknown.
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::agent::agent::{RoutedApproval, resolve_routed_approval};
 use crate::tools::PerToolChannelHandle;
@@ -13,14 +15,20 @@ use zeroclaw_api::channel::{
 pub(crate) struct AskUserApprovalBridge {
     handles: PerToolChannelHandle,
     route: Option<zeroclaw_config::autonomy::ApprovalRoute>,
+    origin: Option<String>,
 }
 
 impl AskUserApprovalBridge {
     pub(crate) fn new(
         handles: PerToolChannelHandle,
         route: Option<zeroclaw_config::autonomy::ApprovalRoute>,
+        origin: Option<String>,
     ) -> Self {
-        Self { handles, route }
+        Self {
+            handles,
+            route,
+            origin,
+        }
     }
 }
 
@@ -66,11 +74,22 @@ impl Channel for AskUserApprovalBridge {
         recipient: &str,
         request: &ChannelApprovalRequest,
     ) -> anyhow::Result<Option<AttributedApprovalResponse>> {
-        let inherited_route = if let Some(route) = &self.route {
+        let all_channels: Vec<(String, Arc<dyn Channel>)> = self
+            .handles
+            .read()
+            .iter()
+            .map(|(name, channel)| (name.clone(), Arc::clone(channel)))
+            .collect();
+
+        let origin_handle = self
+            .origin
+            .as_ref()
+            .and_then(|origin| all_channels.iter().find(|(key, _)| key == origin).cloned());
+
+        let inherited_route = if origin_handle.is_some() {
+            false
+        } else if let Some(route) = &self.route {
             match resolve_routed_approval(&self.handles, route, recipient, request).await {
-                // Cross-crate construction: `AttributedApprovalResponse` is
-                // `#[non_exhaustive]`, so struct-literal syntax is forbidden
-                // from here. Build via the dedicated constructors.
                 RoutedApproval::Decided {
                     response,
                     decider,
@@ -81,21 +100,62 @@ impl Channel for AskUserApprovalBridge {
                             .with_decider_opt(decider),
                     ));
                 }
-                RoutedApproval::Fallthrough => {
-                    // explicit InheritOriginator → originating fan-out below
-                    true
-                }
+                RoutedApproval::Fallthrough => true,
             }
         } else {
             false
         };
 
-        let channels: Vec<(String, Arc<dyn Channel>)> = self
-            .handles
-            .read()
+        let mut sorted_keys: Vec<String> =
+            all_channels.iter().map(|(key, _)| key.clone()).collect();
+        sorted_keys.sort();
+        let registry_order: Vec<String> = all_channels.iter().map(|(key, _)| key.clone()).collect();
+        let channel_identities: Vec<serde_json::Value> = all_channels
             .iter()
-            .map(|(name, channel)| (name.clone(), Arc::clone(channel)))
+            .map(|(key, channel)| {
+                serde_json::json!({
+                    "key": key,
+                    "name": channel.name(),
+                    "alias": ::zeroclaw_api::attribution::Attributable::alias(channel.as_ref()),
+                    "ptr": format!("{:p}", Arc::as_ptr(channel)),
+                })
+            })
             .collect();
+
+        let channels: Vec<(String, Arc<dyn Channel>)> = if let Some(origin) = origin_handle.clone()
+        {
+            vec![origin]
+        } else {
+            let mut seen = HashSet::new();
+            let mut deduped = all_channels;
+            deduped.sort_by(|a, b| a.0.cmp(&b.0));
+            deduped.retain(|(_, channel)| seen.insert(format!("{:p}", Arc::as_ptr(channel))));
+            deduped
+        };
+
+        ::zeroclaw_log::approval_trace!(
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Dispatch)
+                .with_category(::zeroclaw_log::EventCategory::Channel)
+                .with_attrs(::serde_json::json!({
+                    "stage": "bridge_fanout_begin",
+                    "tool": request.tool_name,
+                    "recipient": recipient,
+                    "origin_key": self.origin,
+                    "origin_resolved": origin_handle.as_ref().map(|(key, _)| key.clone()),
+                    "selected_keys": channels.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>(),
+                    "route": self.route.as_ref().map(|r| serde_json::json!({
+                        "approver_channel": r.approver_channel,
+                        "approver_recipient": r.approver_recipient,
+                        "on_no_approver": format!("{:?}", r.on_no_approver),
+                        "timeout_secs": r.timeout_secs,
+                    })),
+                    "inherited_route": inherited_route,
+                    "sorted_keys": sorted_keys,
+                    "registry_order": registry_order,
+                    "channels": channel_identities,
+                })),
+            "approval trace: bridge starting channel fan-out"
+        );
         if channels.is_empty() {
             return Ok(Some(AttributedApprovalResponse::from_runtime(
                 zeroclaw_api::channel::ChannelApprovalResponse::Deny,
@@ -104,14 +164,41 @@ impl Channel for AskUserApprovalBridge {
         }
         let mut saw_error = false;
         for (channel_name, channel) in &channels {
+            let started = Instant::now();
             // Ask for the ATTRIBUTED response, not the legacy one: a back-channel
             // that synthesizes `Some(Deny)` on timeout reports that provenance
             // here, and calling `request_approval` would discard it and relabel
             // the runtime's deny as the operator's.
-            match channel
+            let response = channel
                 .request_approval_attributed(recipient, request)
-                .await
-            {
+                .await;
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            ::zeroclaw_log::approval_trace!(
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_category(::zeroclaw_log::EventCategory::Channel)
+                    .with_outcome(match &response {
+                        Ok(Some(_)) => ::zeroclaw_log::EventOutcome::Success,
+                        Ok(None) => ::zeroclaw_log::EventOutcome::Unknown,
+                        Err(_) => ::zeroclaw_log::EventOutcome::Failure,
+                    })
+                    .with_attrs(::serde_json::json!({
+                        "stage": "bridge_fanout_attempt",
+                        "tool": request.tool_name,
+                        "channel": channel_name,
+                        "elapsed_ms": elapsed_ms,
+                        "outcome": match &response {
+                            Ok(Some(a)) => serde_json::json!({
+                                "response": format!("{:?}", a.response),
+                                "source": format!("{:?}", a.source),
+                                "decider": a.decided_by.clone(),
+                            }),
+                            Ok(None) => serde_json::json!("abstained"),
+                            Err(e) => serde_json::json!({ "error": format!("{}", e) }),
+                        },
+                    })),
+                "approval trace: bridge fan-out attempt finished"
+            );
+            match response {
                 // The deciding back-channel's name travels back on the response
                 // itself, so a concurrent fan-out on the same bridge instance
                 // cannot overwrite this call's attribution.
@@ -270,6 +357,7 @@ mod tests {
                 name: "discord".to_string(),
             })]),
             None,
+            None,
         );
 
         let decided = bridge
@@ -298,7 +386,7 @@ mod tests {
     #[tokio::test]
     async fn fanout_keeps_operator_provenance_for_a_real_answer() {
         let bridge =
-            AskUserApprovalBridge::new(handles_with(vec![approver("acp", "user-A")]), None);
+            AskUserApprovalBridge::new(handles_with(vec![approver("acp", "user-A")]), None, None);
 
         let decided = bridge
             .request_approval_attributed("user-A", &req())
@@ -338,6 +426,7 @@ mod tests {
         let bridge = AskUserApprovalBridge::new(
             handles_with(vec![approver("ws", "nobody"), approver("acp", "user-A")]),
             None,
+            None,
         );
 
         let decided = bridge
@@ -351,12 +440,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn origin_channel_is_asked_instead_of_other_backchannels() {
+        let bridge = AskUserApprovalBridge::new(
+            handles_with(vec![
+                approver("wss", "nobody"),
+                approver("discord", "user-A"),
+            ]),
+            None,
+            Some("wss".to_string()),
+        );
+
+        let decided = bridge
+            .request_approval_attributed("user-A", &req())
+            .await
+            .unwrap();
+
+        assert!(
+            decided.is_none(),
+            "the wss turn must not be decided by the Discord back-channel"
+        );
+    }
+
+    #[tokio::test]
+    async fn origin_channel_takes_precedence_over_a_configured_route() {
+        let bridge = AskUserApprovalBridge::new(
+            handles_with(vec![approver("wss", "nobody"), approver("ops", "operator")]),
+            Some(zeroclaw_config::autonomy::ApprovalRoute {
+                approver_channel: "ops".into(),
+                approver_recipient: Some("operator".into()),
+                on_no_approver: zeroclaw_config::autonomy::OnNoApprover::Deny,
+                timeout_secs: 1,
+            }),
+            Some("wss".to_string()),
+        );
+
+        let decided = bridge
+            .request_approval_attributed("user-A", &req())
+            .await
+            .unwrap();
+
+        assert!(
+            decided.is_none(),
+            "the originating channel wins over a static approval route"
+        );
+    }
+
+    #[tokio::test]
     async fn concurrent_fanouts_keep_their_own_attribution() {
         let bridge = Arc::new(AskUserApprovalBridge::new(
             handles_with(vec![
                 approver("chan-A", "user-A"),
                 approver("chan-B", "user-B"),
             ]),
+            None,
             None,
         ));
 
@@ -385,7 +521,8 @@ mod tests {
 
     #[tokio::test]
     async fn all_backchannels_abstain_yields_no_decision() {
-        let bridge = AskUserApprovalBridge::new(handles_with(vec![approver("ws", "nobody")]), None);
+        let bridge =
+            AskUserApprovalBridge::new(handles_with(vec![approver("ws", "nobody")]), None, None);
         assert!(
             bridge
                 .request_approval_attributed("user-A", &req())
@@ -397,7 +534,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_backchannel_registry_fails_closed() {
-        let bridge = AskUserApprovalBridge::new(handles_with(vec![]), None);
+        let bridge = AskUserApprovalBridge::new(handles_with(vec![]), None, None);
         let decided = bridge
             .request_approval_attributed("user-A", &req())
             .await
@@ -421,6 +558,7 @@ mod tests {
                 on_no_approver: zeroclaw_config::autonomy::OnNoApprover::InheritOriginator,
                 timeout_secs: 1,
             }),
+            None,
         );
         let decided = bridge
             .request_approval_attributed("user-A", &req())

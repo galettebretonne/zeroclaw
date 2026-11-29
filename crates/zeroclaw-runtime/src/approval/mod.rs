@@ -230,6 +230,23 @@ impl ApprovalManager {
         tools
     }
 
+    pub fn trace_policy(&self) -> serde_json::Value {
+        let mut auto_approve: Vec<String> = self.auto_approve.iter().cloned().collect();
+        auto_approve.sort();
+        let mut session_allowlist: Vec<String> =
+            self.session_allowlist.lock().iter().cloned().collect();
+        session_allowlist.sort();
+        serde_json::json!({
+            "level": format!("{:?}", self.autonomy_level),
+            "non_interactive": self.non_interactive,
+            "non_interactive_shell_requires_approval": self.non_interactive_shell_requires_approval,
+            "propagate_runtime_command_approval": self.propagate_runtime_command_approval,
+            "auto_approve": auto_approve,
+            "always_ask": self.always_ask_tools(),
+            "session_allowlist": session_allowlist,
+        })
+    }
+
     /// Check whether a tool call requires interactive approval.
     /// Returns `true` if the call needs a prompt, `false` if it can proceed.
     pub fn needs_approval(&self, tool_name: &str) -> bool {

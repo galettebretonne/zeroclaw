@@ -14480,6 +14480,28 @@ pub fn register_channels_for_tools(
     ];
 
     let map = configured_channel_map(&configured);
+    let mut seeded: Vec<serde_json::Value> = map
+        .iter()
+        .map(|(key, channel)| {
+            serde_json::json!({
+                "key": key,
+                "name": channel.name(),
+                "alias": ::zeroclaw_api::attribution::Attributable::alias(channel.as_ref()),
+                "ptr": format!("{:p}", std::sync::Arc::as_ptr(channel)),
+            })
+        })
+        .collect();
+    seeded.sort_by_key(|entry| entry["key"].as_str().unwrap_or_default().to_string());
+    ::zeroclaw_log::approval_trace!(
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Register)
+            .with_category(::zeroclaw_log::EventCategory::Channel)
+            .with_attrs(::serde_json::json!({
+                "stage": "seed_channels",
+                "configured_count": configured.len(),
+                "channels": seeded,
+            })),
+        "approval trace: seeded channel registries into tool handles"
+    );
     for (key, channel) in &map {
         for handle in handles.iter().flatten() {
             handle.write().insert(key.clone(), Arc::clone(channel));

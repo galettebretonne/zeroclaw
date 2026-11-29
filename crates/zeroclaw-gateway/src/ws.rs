@@ -911,6 +911,18 @@ async fn handle_socket(
     agent
         .channel_handles()
         .register_channel(WS_CHANNEL_KEY, approval_channel.clone());
+    ::zeroclaw_log::approval_trace!(
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Register)
+            .with_category(::zeroclaw_log::EventCategory::Channel)
+            .with_attrs(::serde_json::json!({
+                "stage": "ws_channel_registered",
+                "key": WS_CHANNEL_KEY,
+                "session": session_key,
+                "ptr": format!("{:p}", std::sync::Arc::as_ptr(&approval_channel)),
+                "timeout_secs": WS_APPROVAL_TIMEOUT_SECS,
+            })),
+        "approval trace: websocket approval back-channel registered"
+    );
 
     let ch = agent.channel_handles();
     let channel_names = zeroclaw_channels::orchestrator::register_channels_for_tools(
@@ -1141,6 +1153,19 @@ async fn handle_socket(
                         let _ = sender.send(Message::Text(err.to_string().into())).await;
                         continue;
                     }
+                    let matched = pending_approvals.lock().contains_key(request_id);
+                    ::zeroclaw_log::approval_trace!(
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Receive)
+                            .with_category(::zeroclaw_log::EventCategory::Channel)
+                            .with_attrs(::serde_json::json!({
+                                "stage": "ws_approval_response",
+                                "request_id": request_id,
+                                "decision": decision_str,
+                                "session": session_key,
+                                "matched_pending": matched,
+                            })),
+                        "approval trace: websocket approval response received"
+                    );
                     if let Some(tx) = pending_approvals.lock().remove(request_id) {
                         let _ = tx.send(decision.expect("checked above"));
                     } else {
@@ -1275,13 +1300,27 @@ async fn handle_socket(
                         tool_name,
                         arguments_summary,
                         timeout_secs,
-                    } => serde_json::json!({
+                    } => {
+                        ::zeroclaw_log::approval_trace!(
+                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Send)
+                                .with_category(::zeroclaw_log::EventCategory::Channel)
+                                .with_attrs(::serde_json::json!({
+                                    "stage": "ws_approval_request_frame",
+                                    "request_id": &request_id,
+                                    "tool": &tool_name,
+                                    "session": session_key,
+                                    "timeout_secs": timeout_secs,
+                                })),
+                            "approval trace: websocket approval request frame emitted"
+                        );
+                        serde_json::json!({
                         "type": "approval_request",
                         "request_id": request_id,
                         "tool": tool_name,
-                        "arguments_summary": arguments_summary,
-                        "timeout_secs": timeout_secs,
-                    }),
+                            "arguments_summary": arguments_summary,
+                            "timeout_secs": timeout_secs,
+                        })
+                    }
                     other => {
                         ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"kind": format!("{:?}", other)})), "non-ApprovalRequest event leaked into approval channel");
                         continue;
